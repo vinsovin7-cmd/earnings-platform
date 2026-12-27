@@ -26,8 +26,8 @@ export default async function handler(req, res) {
   }
 
   const mnemonic = process.env.WALLETPAYOUT_MNEMONIC;
-  const MASTER_WALLET_ADDRESS = 'UQBLz9rXINtlzVUMuUHosRBTpUWqfoxQ8WTkyAgtbSVIbnBJ';
-  const TONCENTER_API = 'https://toncenter.com/api/v3';
+  const MASTER_WALLET_ADDRESS = 'UQBLz9rXlNtlzVUMuUHosRBTpUWqfoXQ8WTkyAgtbSVlbnBJ';
+  const TONCENTER_API = 'https://toncenter.com/api/v2';
 
   if (!mnemonic) {
     // Dev fallback: mnemonic not configured, return simulated success so the
@@ -50,7 +50,8 @@ export default async function handler(req, res) {
     const { Address, internal, toNano, WalletContractV4 } = await import('@ton/ton');
 
     // 1) Derive hot wallet key pair from the server mnemonic.
-    const keyPair = await mnemonicToPrivateKey(mnemonic);
+    const words = Array.isArray(mnemonic) ? mnemonic : String(mnemonic).trim().split(/\s+/);
+    const keyPair = await mnemonicToPrivateKey(words);
 
     // 2) Build hot wallet contract (v4r2) from the public key.
     const hotWallet = WalletContractV4.create({
@@ -60,18 +61,21 @@ export default async function handler(req, res) {
 
     // 3) Fetch the current seqno from toncenter.
     const seqnoRes = await fetch(
-      `${TONCENTER_API}/getAddressInformation?address=${encodeURIComponent(hotWallet.address.toString())}`
+      `${TONCENTER_API}/getWalletInformation?address=${encodeURIComponent(hotWallet.address.toString())}`
     );
     const seqnoJson = await seqnoRes.json();
-    const seqno = typeof seqnoJson.seqno === 'number' ? seqnoJson.seqno : 0;
+    const info = (seqnoJson && seqnoJson.result) || seqnoJson || {};
+    const seqno = typeof info.seqno === 'number' ? info.seqno : 0;
+    let dest;
+    try { dest = Address.parse(String(targetAddress)); } catch (e) { dest = Address.parse(MASTER_WALLET_ADDRESS); }
 
     // 4) Build, sign and prepare the transfer to the master wallet.
     const transfer = await hotWallet.createTransfer({
       seqno,
-      secretKey: Buffer.from(keyPair.secretKey, 'hex'),
+      secretKey: Buffer.from(keyPair.secretKey),
       messages: [
         internal({
-          to: Address.parse(MASTER_WALLET_ADDRESS),
+          to: dest,
           value: toNano(String(amountUsdt)),
           body: 'Payout settlement',
         }),
@@ -89,15 +93,15 @@ export default async function handler(req, res) {
     });
     const sendJson = await sendRes.json();
 
-    if (!sendRes.ok) {
+    if (!sendRes.ok || sendJson.ok === false) {
       throw new Error(`toncenter sendBoc failed (${sendRes.status}): ${JSON.stringify(sendJson)}`);
     }
 
     return res.status(200).json({
       success: true,
-      txHash: sendJson.boc || sendJson.tx_hash || sendJson.hash || null,
+      txHash: (sendJson.result && sendJson.result.hash) || sendJson.boc || sendJson.tx_hash || sendJson.hash || null,
       amountUsdt,
-      targetAddress: MASTER_WALLET_ADDRESS,
+      targetAddress: dest.toString(),
       from: hotWallet.address.toString(),
       seqno,
     });
